@@ -4,9 +4,16 @@ on:
   push:
     branches:
       - main
+    # Docs-only changes do not need a rebuild/redeploy
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   workflow_dispatch:
 
 # Least privilege by default; only the deploy job gets an OIDC token
