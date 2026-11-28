@@ -98,6 +98,7 @@ resource "azurerm_kubernetes_cluster" "main" {
   network_profile {
     network_plugin      = "azure"
     network_plugin_mode = "overlay"
+    network_policy      = "azure"
 
     service_cidr   = "10.20.0.0/16"
     dns_service_ip = "10.20.0.10"
