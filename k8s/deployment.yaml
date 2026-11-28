@@ -8,6 +8,14 @@ metadata:
 spec:
   replicas: 2
 
+  # Single small node: replace pods one at a time instead of surging an
+  # extra pod that would not fit. One replica keeps serving during rollout.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+
   selector:
     matchLabels:
       app: henkel-api
@@ -46,7 +54,7 @@ spec:
 
           resources:
             requests:
-              cpu: 100m
+              cpu: 50m
               memory: 128Mi
             limits:
               cpu: 500m
