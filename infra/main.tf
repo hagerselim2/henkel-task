@@ -66,6 +66,11 @@ resource "azurerm_log_analytics_workspace" "main" {
 }
 
 # AKS
+# The API server stays public because GitHub-hosted runners deploy from
+# dynamic IP ranges. Access is protected by Entra ID + Azure RBAC and
+# local accounts are disabled. Restrict authorized IP ranges (or use a
+# private cluster with self-hosted runners) for production.
+# trivy:ignore:AZU-0041
 resource "azurerm_kubernetes_cluster" "main" {
   name                = "${var.name_prefix}-aks"
   location            = var.location
