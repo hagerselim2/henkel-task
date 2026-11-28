@@ -11,6 +11,15 @@ This repository holds a small Node.js API. It is built as a container, scanned, 
 | CI/CD | GitHub Actions: [.github/workflows/ci-cd.yml](.github/workflows/ci-cd.yml) |
 | IaC | Terraform: [infra/](infra/) |
 
+### Where each exercise section lives
+
+| Section | Deliverable |
+|---|---|
+| 1 – Platform engineering baseline | This README, [Dockerfile](Dockerfile), [infra/](infra/), [k8s/](k8s/), [ci-cd.yml](.github/workflows/ci-cd.yml) |
+| 2 – Security hardening | [Security](#security) section below + scan evidence in [docs/security/](docs/security/) |
+| 3 – Multi-cloud connectivity | [docs/network-design.md](docs/network-design.md) + [network-diagram.png](docs/network-diagram.png) / [.drawio](docs/network-diagram.drawio) |
+| 4 – SRE and observability | [docs/observability.md](docs/observability.md) + [alerts.yaml](docs/alerts.yaml) with unit tests ([alerts.test.yaml](docs/alerts.test.yaml), run by [observability.yml](.github/workflows/observability.yml)) |
+
 > The exercise names `.azuredevops/pipeline.yaml` as an example. I used GitHub Actions because the code is hosted on GitHub. It also supports OIDC federation to Azure without extra service connections. The pipeline stages are the same as they would be in Azure DevOps.
 
 ---
@@ -82,10 +91,15 @@ flowchart LR
 │   ├── service.yaml      # LoadBalancer :80 -> 8080
 │   └── networkpolicy.yaml# default-deny, allow 8080 in + DNS out
 ├── infra/                # Terraform: ACR, AKS, Log Analytics, role assignments
-├── docs/security/        # Scan evidence (Trivy, npm audit)
+├── docs/
+│   ├── security/         # Scan evidence (Trivy, npm audit, live cluster checks)
+│   ├── network-design.md # Section 3 + network-diagram.png / .drawio
+│   ├── observability.md  # Section 4
+│   └── alerts.yaml       # Prometheus rules + alerts.test.yaml
 └── .github/workflows/
     ├── ci-cd.yml         # test -> build/scan -> deploy
-    └── terraform.yml     # plan-only drift detection
+    ├── terraform.yml     # plan-only drift detection
+    └── observability.yml # promtool check + test of alert rules
 ```
 
 ---
@@ -284,7 +298,7 @@ Image size in ACR (compressed): **53.5 MB**, down from **62 MB** for the origina
 - One environment, and deploys go straight from `main`.
 - The Terraform service principal object ID in `terraform.yml` is hard-coded. It is not a secret, but it should be a repository variable.
 - `IMAGE_PLACEHOLDER` + `sed` instead of Kustomize/Helm (Trivy `KSV-0013`, MEDIUM, reports the missing tag in the raw manifest).
-- The Log Analytics workspace exists, but Container Insights is not connected yet (planned in Section 4).
+- The Log Analytics workspace exists but is unused. The Section 4 design uses OpenTelemetry + Prometheus/Loki/Tempo/Grafana instead, and it is not deployed on the demo cluster (see [observability.md](docs/observability.md#12-tradeoffs-and-limitations)).
 - My `RBAC Cluster Admin` role assignment was created by hand, not in Terraform.
 
 ## Missing improvements

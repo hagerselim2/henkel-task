@@ -1,0 +1,79 @@
+# Unit tests for alerts.yaml:  promtool test rules alerts.test.yaml
+rule_files:
+  - alerts.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # 5 % of backend requests fail (SLO allows 0.1 %) -> fast burn must page
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="backend-api", http_response_status_code="200"}'
+        values: '0+95x120'
+      - series: 'http_server_request_duration_seconds_count{job="backend-api", http_response_status_code="500"}'
+        values: '0+5x120'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: AvailabilityErrorBudgetBurnFast
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              slo: availability
+              job: backend-api
+            exp_annotations:
+              summary: "backend-api is burning its availability error budget fast"
+              description: "5xx ratio is far above the 99.9 % SLO. At this rate the 30-day error budget is used up within days. Check the Application dashboard and recent deployments."
+              runbook_url: "https://runbooks.henkel.internal/slo/availability-burn"
+
+  # Healthy service: no 5xx -> no page
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="backend-api", http_response_status_code="200"}'
+        values: '0+100x120'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: AvailabilityErrorBudgetBurnFast
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: HighErrorRate
+        exp_alerts: []
+    promql_expr_test:
+      # The "or ... * 0" branch keeps the SLI at 0 instead of "no data"
+      - expr: job:slo_availability_error_ratio:rate5m
+        eval_time: 60m
+        exp_samples:
+          - labels: 'job:slo_availability_error_ratio:rate5m{job="backend-api"}'
+            value: 0
+
+  # 0.2 % errors: above the budget, but below both page thresholds -> must not page
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="backend-api", http_response_status_code="200"}'
+        values: '0+998x240'
+      - series: 'http_server_request_duration_seconds_count{job="backend-api", http_response_status_code="500"}'
+        values: '0+2x240'
+    alert_rule_test:
+      - eval_time: 4h
+        alertname: AvailabilityErrorBudgetBurnFast
+        exp_alerts: []
+
+  # Synthetic probe fails for 4 minutes -> EndpointDown pages after the 2 m "for"
+  - interval: 1m
+    input_series:
+      - series: 'probe_success{job="blackbox-http", instance="https://app.henkel.example/health"}'
+        values: '1 1 1 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: EndpointDown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: EndpointDown
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: blackbox-http
+              instance: https://app.henkel.example/health
+            exp_annotations:
+              summary: "Synthetic probe failing for https://app.henkel.example/health"
+              description: "The blackbox probe cannot get a 2xx response. The endpoint is unreachable from at least one probe location."
+              runbook_url: "https://runbooks.henkel.internal/availability/endpoint-down"

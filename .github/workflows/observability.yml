@@ -1,0 +1,44 @@
+name: Observability Rules
+
+# Lint and unit-test the Prometheus alerting rules (docs/alerts.yaml)
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "docs/alerts*.yaml"
+      - ".github/workflows/observability.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "docs/alerts*.yaml"
+      - ".github/workflows/observability.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PROMETHEUS_IMAGE: prom/prometheus:v3.5.0 # LTS release
+
+jobs:
+  promtool:
+    name: promtool check + test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Check rule syntax
+        run: |
+          docker run --rm -v "$PWD/docs:/rules:ro" -w /rules \
+            --entrypoint promtool "$PROMETHEUS_IMAGE" \
+            check rules alerts.yaml
+
+      - name: Run rule unit tests
+        run: |
+          docker run --rm -v "$PWD/docs:/rules:ro" -w /rules \
+            --entrypoint promtool "$PROMETHEUS_IMAGE" \
+            test rules alerts.test.yaml
