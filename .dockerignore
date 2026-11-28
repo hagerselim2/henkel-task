@@ -1,11 +1,18 @@
-
+# Only package*.json and src/ are needed in the build context
 node_modules
 npm-debug.log
 .git
+.github
 .gitignore
 .env
 .env.*
 coverage
 tests
+docs
+infra
+k8s
 Dockerfile
+.dockerignore
 docker-compose.yml
+*.md
+log

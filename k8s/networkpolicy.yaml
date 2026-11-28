@@ -1,0 +1,27 @@
+# Default-deny for the henkel-api pods, then allow only what the app needs.
+# Enforced by Azure Network Policy Manager (network_policy = "azure" in infra/main.tf).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: henkel-api
+  labels:
+    app: henkel-api
+spec:
+  podSelector:
+    matchLabels:
+      app: henkel-api
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # HTTP from the load balancer, kubelet probes and in-cluster clients
+    - ports:
+        - port: 8080
+          protocol: TCP
+  egress:
+    # The API has no outbound dependencies; allow DNS only
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP

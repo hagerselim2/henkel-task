@@ -9,16 +9,24 @@ on:
       - main
   workflow_dispatch:
 
+# Least privilege by default; only the deploy job gets an OIDC token
 permissions:
   contents: read
-  id-token: write
+
+# One run per branch; never cancel a deployment that is already running on main
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   IMAGE_NAME: henkel-api
+  NODE_VERSION: "22"
+  SCAN_SEVERITY: HIGH,CRITICAL
+  IMAGE_ARTIFACT: henkel-api-image
 
 jobs:
-  test-and-scan:
-    name: Test and Security Scan
+  test:
+    name: Test and Dependency Scan
     runs-on: ubuntu-latest
 
     steps:
@@ -28,7 +36,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - name: Install Dependencies
@@ -37,45 +45,41 @@ jobs:
       - name: Run Tests
         run: npm test
 
-      - name: Dependency Vulnerability Scan
+      # SCA gate 1: npm advisory database, fails on HIGH/CRITICAL
+      - name: Dependency Scan (npm audit)
         run: npm audit --audit-level=high
 
-      - name: Trivy Filesystem Scan
+      # SCA gate 2 + IaC misconfiguration + secret scan of the repository
+      - name: Repository Scan (Trivy fs)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
           scanners: vuln,secret,misconfig
-          severity: HIGH,CRITICAL
+          severity: ${{ env.SCAN_SEVERITY }}
           ignore-unfixed: true
           exit-code: 1
+          output: trivy-fs-report.txt
 
-      - name: Setup Docker Buildx
-        uses: docker/setup-buildx-action@v4
+      - name: Show Repository Scan Report
+        if: always()
+        run: cat trivy-fs-report.txt 2>/dev/null || true
 
-      - name: Build Container Image
-        run: |
-          docker buildx build \
-            --load \
-            --tag $IMAGE_NAME:${GITHUB_SHA} \
-            --cache-from type=gha \
-            --cache-to type=gha,mode=max \
-            .
-
-      - name: Trivy Container Image Scan
-        uses: aquasecurity/trivy-action@v0.36.0
+      - name: Upload Repository Scan Report
+        if: always()
+        uses: actions/upload-artifact@v7
         with:
-          image-ref: henkel-api:${{ github.sha }}
-          format: table
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: 1
+          name: trivy-fs-report
+          path: trivy-fs-report.txt
+          if-no-files-found: ignore
 
-  deploy:
-    name: Deploy to Azure AKS
-    needs: test-and-scan
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+  build:
+    name: Build, Smoke Test and Image Scan
+    needs: test
     runs-on: ubuntu-latest
+
+    env:
+      IMAGE_REF: henkel-api:${{ github.sha }}
 
     steps:
       - name: Checkout
@@ -84,6 +88,115 @@ jobs:
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v4
 
+      - name: Build Container Image
+        run: |
+          docker buildx build \
+            --load \
+            --tag "$IMAGE_REF" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
+            .
+
+          docker image ls "$IMAGE_NAME"
+
+      # Run the image with the same restrictions as in Kubernetes
+      - name: Smoke Test Container
+        run: |
+          docker run -d --name smoke \
+            --read-only --tmpfs /tmp \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -p 8080:8080 \
+            "$IMAGE_REF"
+
+          for i in $(seq 1 20); do
+            if curl --fail --silent http://127.0.0.1:8080/health; then
+              echo
+              echo "Smoke test passed"
+              echo "Container user: $(docker exec smoke id)"
+              docker rm -f smoke >/dev/null
+              exit 0
+            fi
+            sleep 1
+          done
+
+          docker logs smoke
+          echo "Smoke test failed"
+          exit 1
+
+      - name: Image Scan (Trivy)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_REF }}
+          scanners: vuln,secret
+          severity: ${{ env.SCAN_SEVERITY }}
+          ignore-unfixed: true
+          exit-code: 1
+          output: trivy-image-report.txt
+
+      - name: Show Image Scan Report
+        if: always()
+        run: cat trivy-image-report.txt 2>/dev/null || true
+
+      - name: Generate SBOM (CycloneDX)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_REF }}
+          format: cyclonedx
+          output: sbom.cdx.json
+          skip-setup-trivy: true
+
+      - name: Upload Image Scan Report and SBOM
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-image-report
+          path: |
+            trivy-image-report.txt
+            sbom.cdx.json
+          if-no-files-found: ignore
+
+      # The exact image that was tested and scanned is promoted to deploy
+      - name: Export Image
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: docker save "$IMAGE_REF" | gzip > image.tar.gz
+
+      - name: Upload Image Artifact
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.IMAGE_ARTIFACT }}
+          path: image.tar.gz
+          retention-days: 1
+
+  deploy:
+    name: Deploy to Azure AKS
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download Image Artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.IMAGE_ARTIFACT }}
+
+      - name: Load Image
+        run: gunzip -c image.tar.gz | docker load
+
+      # OIDC federation: no client secret or registry password stored in GitHub
       - name: Azure Login with OIDC
         uses: azure/login@v3
         with:
@@ -91,19 +204,13 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Login to ACR
-        run: az acr login --name "${{ vars.ACR_NAME }}"
-
-      - name: Build and Push Image
-        env:
-          ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
+      - name: Push Image to ACR
         run: |
-          docker buildx build \
-            --push \
-            --tag "$ACR_LOGIN_SERVER/$IMAGE_NAME:${GITHUB_SHA}" \
-            --cache-from type=gha \
-            --cache-to type=gha,mode=max \
-            .
+          az acr login --name "${{ vars.ACR_NAME }}"
+
+          TARGET="$ACR_LOGIN_SERVER/$IMAGE_NAME:${GITHUB_SHA}"
+          docker tag "$IMAGE_NAME:${GITHUB_SHA}" "$TARGET"
+          docker push "$TARGET"
 
       - name: Install kubectl and kubelogin
         run: sudo az aks install-cli
@@ -119,38 +226,54 @@ jobs:
           kubelogin convert-kubeconfig -l azurecli
 
       - name: Deploy Application
-        env:
-          ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
         run: |
           IMAGE="$ACR_LOGIN_SERVER/$IMAGE_NAME:${GITHUB_SHA}"
 
-          sed "s|IMAGE_PLACEHOLDER|$IMAGE|g" \
-            k8s/deployment.yaml | kubectl apply -f -
-
+          kubectl apply -f k8s/networkpolicy.yaml
           kubectl apply -f k8s/service.yaml
+          sed "s|IMAGE_PLACEHOLDER|$IMAGE|g" k8s/deployment.yaml | kubectl apply -f -
 
-          kubectl rollout status deployment/henkel-api \
-            --timeout=180s
+          if ! kubectl rollout status deployment/henkel-api --timeout=180s; then
+            echo "Rollout failed - rolling back to previous revision"
+            kubectl describe deployment/henkel-api
+            kubectl get pods -l app=henkel-api
+            kubectl rollout undo deployment/henkel-api
+            kubectl rollout status deployment/henkel-api --timeout=180s
+            exit 1
+          fi
 
-      - name: Validate Application Health
+      - name: Validate Public Endpoint
         run: |
-          kubectl port-forward deployment/henkel-api 18080:8080 \
-            >/tmp/port-forward.log 2>&1 &
-
-          PF_PID=$!
-          trap 'kill $PF_PID 2>/dev/null || true' EXIT
-
           for i in $(seq 1 30); do
-            if curl --fail --silent http://127.0.0.1:18080/health; then
-              echo "Health check passed"
-              exit 0
-            fi
-            sleep 2
+            IP=$(kubectl get service henkel-api -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+            [ -n "$IP" ] && break
+            echo "Waiting for load balancer IP..."
+            sleep 10
           done
 
-          cat /tmp/port-forward.log
-          echo "Health check failed"
+          if [ -z "$IP" ]; then
+            kubectl describe service henkel-api
+            echo "Load balancer IP was not assigned"
+            exit 1
+          fi
+
+          URL="http://$IP/health"
+
+          for i in $(seq 1 30); do
+            if BODY=$(curl --fail --silent --max-time 5 "$URL"); then
+              echo "Health check passed: $BODY"
+              {
+                echo "### Deployed"
+                echo ""
+                echo "- Image: \`$ACR_LOGIN_SERVER/$IMAGE_NAME:${GITHUB_SHA}\`"
+                echo "- Health endpoint: $URL"
+                echo "- Response: \`$BODY\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+
+          kubectl get pods -l app=henkel-api -o wide
+          echo "Health check failed for $URL"
           exit 1
-
-
-

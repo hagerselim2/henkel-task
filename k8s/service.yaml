@@ -1,19 +1,19 @@
-
 apiVersion: v1
 kind: Service
 metadata:
   name: henkel-api
   labels:
     app: henkel-api
-
 spec:
-  type: ClusterIP
-
+  # Public Azure Standard Load Balancer IP so reviewers can reach /health.
+  # To restrict callers, add:  loadBalancerSourceRanges: ["<your-ip>/32"]
+  type: LoadBalancer
+  # Keep the client source IP and avoid an extra node-to-node hop
+  externalTrafficPolicy: Local
   selector:
     app: henkel-api
-
   ports:
     - name: http
-      port: 8080
-      targetPort: 8080
+      port: 80
+      targetPort: http
       protocol: TCP
