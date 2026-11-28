@@ -1,0 +1,19 @@
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: henkel-api
+  labels:
+    app: henkel-api
+
+spec:
+  type: ClusterIP
+
+  selector:
+    app: henkel-api
+
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP

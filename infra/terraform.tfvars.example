@@ -1,0 +1,8 @@
+subscription_id          = "YOUR_AZURE_SUBSCRIPTION_ID"
+resource_group_name      = "rg-henkel-dev"
+name_prefix              = "henkel"
+acr_prefix               = "henkel"
+location                 = "swedencentral"
+node_count               = 1
+node_vm_size             = "Standard_D2s_v5"
+github_actions_object_id = "YOUR_GITHUB_SERVICE_PRINCIPAL_OBJECT_ID"
