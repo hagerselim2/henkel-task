@@ -133,6 +133,13 @@ resource "azurerm_role_assignment" "acr_pull" {
   principal_id         = azurerm_kubernetes_cluster.main.kubelet_identity[0].object_id
 }
 
+# Allow GitHub Actions to read the resource group (terraform plan / drift detection)
+resource "azurerm_role_assignment" "github_rg_reader" {
+  scope                = data.azurerm_resource_group.main.id
+  role_definition_name = "Reader"
+  principal_id         = var.github_actions_object_id
+}
+
 # Allow GitHub Actions to push images to ACR
 resource "azurerm_role_assignment" "github_acr_push" {
   scope                = azurerm_container_registry.main.id

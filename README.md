@@ -65,7 +65,8 @@ flowchart LR
 | GitHub Actions service principal (OIDC) | `deploy` job | `AcrPush` | ACR |
 | | | `Azure Kubernetes Service Cluster User Role` | AKS |
 | | | `Azure Kubernetes Service RBAC Writer` | AKS (Kubernetes data plane) |
-| | `terraform.yml` | `Storage Blob Data Contributor` | Terraform state storage account (bootstrap) |
+| | `terraform.yml` (drift detection) | `Reader` | `rg-henkel-dev` |
+| | | `Storage Blob Data Contributor` | Terraform state storage account (bootstrap) |
 
 ---
 
@@ -84,7 +85,7 @@ flowchart LR
 ├── docs/security/        # Scan evidence (Trivy, npm audit)
 └── .github/workflows/
     ├── ci-cd.yml         # test -> build/scan -> deploy
-    └── terraform.yml     # manual plan / apply
+    └── terraform.yml     # plan-only drift detection
 ```
 
 ---
@@ -132,7 +133,7 @@ terraform plan -out tfplan
 terraform apply tfplan
 ```
 
-Or start **Actions → Terraform Infrastructure → Run workflow** (plan only; tick `apply` to apply).
+Apply is a **human step** run by an Owner, because creating role assignments needs Owner or User Access Administrator, and the CI identity should never hold that. The **Terraform Plan (drift detection)** workflow runs `fmt`, `validate` and `plan -detailed-exitcode` on every `infra/**` change on `main`, every Monday, and on demand. It **fails when Azure differs from the code** (exit code 2), so changes made in the portal are caught.
 
 ### 4. Deploy
 
@@ -291,7 +292,7 @@ Image size in ACR (compressed): **53.5 MB**, down from **62 MB** for the origina
 - Kustomize overlays per environment, and a Helm chart for reuse.
 - Horizontal Pod Autoscaler and PodDisruptionBudget (the second needs at least 2 nodes to be useful).
 - Structured JSON logging, metrics and traces (Section 4).
-- `terraform plan` on pull requests, with the plan posted as a PR comment. Drift detection on a schedule.
+- `terraform plan` on pull requests, with the plan posted as a PR comment. This needs a federated credential for the `pull_request` subject.
 
 ---
 

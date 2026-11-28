@@ -31,7 +31,7 @@ variable "node_count" {
 variable "node_vm_size" {
   description = "AKS node virtual machine size"
   type        = string
-  default     = "Standard_D2s_v3"
+  default     = "Standard_D2s_v5"
 }
 
 variable "location" {
