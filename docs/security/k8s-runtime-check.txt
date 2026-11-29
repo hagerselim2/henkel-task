@@ -1,55 +1,48 @@
-# Runtime validation of the deployed workload  date: 2026-11-28T21:31:07Z
+# Runtime validation of the deployed workload
+# image: henkelsoumks.azurecr.io/henkel-api:0f1128b1b05b3bbdf1e7b48c50b5082e4ce9f126
+# digest: sha256:9cef4bf2788c2b1d0ad478a5c8adbaf67f121fedfc4b87c115eccd6541e9ecad
+# date: 2026-11-29T01:26:55Z
 
 $ kubectl get deploy,pods,svc,netpol -l app=henkel-api
-NAME                         READY   UP-TO-DATE   AVAILABLE   AGE   CONTAINERS   IMAGES                                                                        SELECTOR
-deployment.apps/henkel-api   2/2     2            2           37m   app          henkelsoumks.azurecr.io/henkel-api:b11724c70dcd77cc859afbd103f8836ff444ef6f   app=henkel-api
+NAME                         READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/henkel-api   2/2     2            2           4h33m
 
-NAME                              READY   STATUS    RESTARTS   AGE   IP             NODE                             NOMINATED NODE   READINESS GATES
-pod/henkel-api-846f55bdb6-56lmh   1/1     Running   0          62s   10.244.0.39    aks-system-20151583-vmss000000   <none>           <none>
-pod/henkel-api-846f55bdb6-q2knj   1/1     Running   0          45s   10.244.0.110   aks-system-20151583-vmss000000   <none>           <none>
+NAME                              READY   STATUS    RESTARTS   AGE
+pod/henkel-api-7694f67cdc-4jqkb   1/1     Running   0          2m54s
+pod/henkel-api-7694f67cdc-wr9z9   1/1     Running   0          3m11s
 
-NAME                 TYPE           CLUSTER-IP     EXTERNAL-IP    PORT(S)        AGE   SELECTOR
-service/henkel-api   LoadBalancer   10.20.12.180   4.166.108.34   80:31158/TCP   37m   app=henkel-api
+NAME                 TYPE           CLUSTER-IP     EXTERNAL-IP    PORT(S)        AGE
+service/henkel-api   LoadBalancer   10.20.12.180   4.166.108.34   80:31158/TCP   4h33m
 
 NAME                                         POD-SELECTOR     AGE
-networkpolicy.networking.k8s.io/henkel-api   app=henkel-api   11m
+networkpolicy.networking.k8s.io/henkel-api   app=henkel-api   4h7m
 
-$ kubectl exec henkel-api-846f55bdb6-56lmh -- id
+$ kubectl exec <pod> -- id
 uid=1000(app) gid=1000(app) groups=1000(app)
 
-$ kubectl exec henkel-api-846f55bdb6-56lmh -- touch /app/x   # expect: read-only file system
+$ kubectl exec <pod> -- touch /app/x   # expect: read-only file system
 touch: /app/x: Read-only file system
 command terminated with exit code 1
 
-$ kubectl exec henkel-api-846f55bdb6-56lmh -- ls /usr/local/bin /usr/local/lib   # expect: node only, no npm/npx/yarn/corepack
+$ kubectl exec <pod> -- ls /usr/local/bin /usr/local/lib   # expect: node only
 /usr/local/bin:
 node
 
 /usr/local/lib:
 
-$ kubectl exec henkel-api-846f55bdb6-56lmh -- cat /proc/1/status | grep Cap   # expect: all capabilities 0
+$ kubectl exec <pod> -- cat /proc/1/status | grep -E 'Cap|NoNewPrivs|Seccomp'   # expect: capabilities 0
 CapPrm:	0000000000000000
 CapEff:	0000000000000000
 CapBnd:	0000000000000000
 NoNewPrivs:	1
 Seccomp:	2
 
-$ kubectl rollout history deploy/henkel-api
-deployment.apps/henkel-api 
-REVISION  CHANGE-CAUSE
-2         <none>
-3         <none>
-4         <none>
-5         <none>
-
-
 $ curl -i http://4.166.108.34/health   # expect: 200, no X-Powered-By
 HTTP/1.1 200 OK
 Content-Type: application/json; charset=utf-8
 Content-Length: 65
-ETag: W/"41-5QMe8zcxG5BoabYAoc3jZpgGR/U"
-Date: Sat, 28 Nov 2026 21:31:23 GMT
 Connection: keep-alive
 Keep-Alive: timeout=5
 
 {"status":"healthy","message":"Henkel assessment API is running"}
+

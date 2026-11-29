@@ -130,7 +130,7 @@ Two more workflows:
 | File | Result |
 |---|---|
 | [trivy-image-before.txt](docs/security/trivy-image-before.txt) | Original base image: 10 HIGH vulnerabilities, all inside npm |
-| [trivy-image-after.txt](docs/security/trivy-image-after.txt) | Deployed image: 0 HIGH/CRITICAL |
+| [trivy-image-after.txt](docs/security/trivy-image-after.txt) | The image running in AKS (`henkel-api:0f1128b`, scanned by digest from ACR): 0 HIGH/CRITICAL |
 | [trivy-fs-scan.txt](docs/security/trivy-fs-scan.txt) | Repository scan: 0 HIGH/CRITICAL. One known finding, `AZU-0041` (public AKS API server), is suppressed on purpose as an accepted risk (see Tradeoffs). It is not absent |
 | [npm-audit.txt](docs/security/npm-audit.txt) | 0 vulnerabilities |
 | [k8s-runtime-check.txt](docs/security/k8s-runtime-check.txt) | Live pod runs as user 1000, read-only filesystem, no capabilities |
