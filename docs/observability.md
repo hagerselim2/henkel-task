@@ -64,10 +64,12 @@ One rule for metrics: no user IDs, full URLs or request IDs as labels. They blow
 
 ## SLOs
 
-| What | Target (30 days) | Allowed failures |
+| What | Target (30 days) | Error budget |
 |---|---|---|
-| Availability: requests that don't fail with 5xx | 99.9 % | about 43 minutes a month |
-| Latency: requests faster than 500 ms | 99 % | 1 % of requests |
+| Availability: requests that don't fail with 5xx | 99.9 % | 0.1 % of requests may fail |
+| Latency: requests faster than 500 ms | 99 % | 1 % of requests may be slower |
+
+Both SLOs count requests, not minutes, so a short outage at night uses less budget than the same outage at peak traffic.
 
 These targets are a starting point. I'd agree the real numbers with the product owner after a few weeks of data.
 
@@ -145,7 +147,7 @@ The rules:
 - **Loki labels:** only a few fixed labels (cluster, namespace, service, level, environment). Trace IDs and routes stay inside the log line; otherwise Loki gets slow and expensive.
 
 **How a request is followed end to end:**
-1. CloudFront adds an `X-Request-ID` header if the request doesn't have one.
+1. A small CloudFront Function on viewer requests creates an `X-Request-ID` header (a UUID) if the request doesn't have one. CloudFront doesn't do this by itself.
 2. The frontend starts a trace and passes `traceparent` and `X-Request-ID` to the backend.
 3. The backend continues the same trace, and every log line includes the trace ID.
 4. In Grafana I can go from a latency graph to a trace, and from the trace to its logs.
@@ -168,7 +170,7 @@ We also return the request ID to the client. When a user reports an error, suppo
 |---|---|---|
 | Metrics | 15 days at full detail, 13 months at 5-minute resolution | debugging now, capacity planning and yearly comparison later |
 | Application logs | 14 days searchable, 90 days archived | most debugging happens within days |
-| Audit and security logs | 1 year, cannot be changed | compliance and investigations |
+| Audit and security logs | 1 year in Azure Blob Storage with a time-based immutability (WORM) policy, so nobody can change or delete them early | compliance and investigations |
 | Traces | 7 days | only useful for recent problems |
 
 ## How I'd hunt the latency spikes and random failures

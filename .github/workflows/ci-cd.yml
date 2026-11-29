@@ -241,16 +241,26 @@ jobs:
           sed "s|IMAGE_PLACEHOLDER|$IMAGE|g" k8s/deployment.yaml | kubectl apply -f -
 
           if ! kubectl rollout status deployment/henkel-api --timeout=180s; then
-            echo "Rollout failed - rolling back to previous revision"
+            echo "::error::Rollout failed - rolling back to previous revision"
             kubectl describe deployment/henkel-api
             kubectl get pods -l app=henkel-api
-            kubectl rollout undo deployment/henkel-api
-            kubectl rollout status deployment/henkel-api --timeout=180s
+            kubectl rollout undo deployment/henkel-api || echo "::error::No previous revision to roll back to"
+            kubectl rollout status deployment/henkel-api --timeout=180s || true
             exit 1
           fi
 
       - name: Validate Public Endpoint
         run: |
+          check_health() {
+            for i in $(seq 1 30); do
+              if BODY=$(curl --fail --silent --max-time 5 "$1"); then
+                return 0
+              fi
+              sleep 5
+            done
+            return 1
+          }
+
           for i in $(seq 1 30); do
             IP=$(kubectl get service henkel-api -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
             [ -n "$IP" ] && break
@@ -258,29 +268,43 @@ jobs:
             sleep 10
           done
 
+          # A missing IP is a Service / load balancer problem; rolling back
+          # the Deployment would not fix it, so fail without rollback.
           if [ -z "$IP" ]; then
             kubectl describe service henkel-api
-            echo "Load balancer IP was not assigned"
+            echo "::error::Load balancer IP was not assigned"
             exit 1
           fi
 
           URL="http://$IP/health"
 
-          for i in $(seq 1 30); do
-            if BODY=$(curl --fail --silent --max-time 5 "$URL"); then
-              echo "Health check passed: $BODY"
-              {
-                echo "### Deployed"
-                echo ""
-                echo "- Image: \`$ACR_LOGIN_SERVER/$IMAGE_NAME:${GITHUB_SHA}\`"
-                echo "- Health endpoint: $URL"
-                echo "- Response: \`$BODY\`"
-              } >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            sleep 5
-          done
+          if check_health "$URL"; then
+            echo "Health check passed: $BODY"
+            {
+              echo "### Deployed"
+              echo ""
+              echo "- Image: \`$ACR_LOGIN_SERVER/$IMAGE_NAME:${GITHUB_SHA}\`"
+              echo "- Health endpoint: $URL"
+              echo "- Response: \`$BODY\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
 
+          # New revision is running but not healthy from the outside:
+          # restore the previous revision, verify it, and still fail the run.
+          echo "::error::Public health check failed for $URL - rolling back"
           kubectl get pods -l app=henkel-api -o wide
-          echo "Health check failed for $URL"
+
+          if ! kubectl rollout undo deployment/henkel-api; then
+            echo "::error::No previous revision to roll back to"
+            exit 1
+          fi
+          kubectl rollout status deployment/henkel-api --timeout=180s || true
+
+          if check_health "$URL"; then
+            echo "Previous revision restored and healthy: $BODY"
+            echo "### Deployment of \`${GITHUB_SHA}\` rolled back (public health check failed); previous revision is healthy" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Previous revision is also unhealthy - manual action needed"
+          fi
           exit 1

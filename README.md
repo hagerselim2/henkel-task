@@ -31,7 +31,7 @@ GitHub push ──► GitHub Actions: test ─► build + scan ─► deploy
 
 | Azure resource | Purpose |
 |---|---|
-| AKS `henkel-aks` | Runs the app. Free tier, 1 node, Entra ID login only, network policies on |
+| AKS `henkel-aks` | Runs the app. Free control-plane tier (no charge for the control plane); one `Standard_D2s_v5` worker node, whose VM, disk and network are billed normally. Entra ID login only, network policies on |
 | ACR `henkelsoumks` | Stores the images. Admin user disabled |
 | Log Analytics `henkel-law` | Log workspace |
 | Role assignments | AKS can pull from ACR. The GitHub identity can push images, deploy to AKS and read the resource group |
@@ -61,10 +61,15 @@ terraform plan -out tfplan
 terraform apply tfplan
 ```
 
-Some things must exist before Terraform runs:
-- the resource group `rg-henkel-dev`,
-- the Terraform state storage account,
-- a GitHub app registration with a federated credential for this repo.
+Some things must exist before Terraform runs. An administrator creates them once:
+
+| Prerequisite | Value |
+|---|---|
+| Resource group for the app | `rg-henkel-dev` |
+| Terraform state | resource group `rg-henkel-tfstate`, storage account `sthenkelstate12345`, container `tfstate`, key `henkel.terraform.tfstate` |
+| State authentication | Entra ID (`use_azuread_auth`), no storage account key. The caller needs `Storage Blob Data Contributor` on the storage account |
+| GitHub identity | an app registration with a federated credential for this repo's `main` branch |
+| Who runs `terraform apply` | someone with Owner or User Access Administrator on `rg-henkel-dev`, because Terraform creates role assignments. The GitHub identity deliberately does not have these rights |
 
 **Deploy:** push to `main`. The pipeline needs these repository variables:
 - `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`
@@ -79,15 +84,15 @@ These are IDs, not secrets.
 |---|---|
 | **test** | install, unit tests, `npm audit`, Trivy scan of the repo (dependencies, secrets, Terraform and Kubernetes misconfigurations) |
 | **build** | build the image with layer caching, start it and check `/health`, Trivy image scan, create an SBOM |
-| **deploy** (main only) | push the exact image that was scanned to ACR, deploy to AKS, wait for the rollout (roll back automatically if it fails), check the public `/health` |
+| **deploy** (main only) | push the exact image that was scanned to ACR, deploy to AKS, wait for the rollout, check the public `/health`. If the rollout **or** the public health check fails, the previous revision is restored and checked, and the run still fails |
 
 Two more workflows:
-- [terraform.yml](.github/workflows/terraform.yml) runs `terraform plan` weekly and on infra changes. It fails if Azure no longer matches the code.
+- [terraform.yml](.github/workflows/terraform.yml) runs `terraform plan` weekly and on infra changes. It fails when Azure and the code differ. That can be drift (a change made outside Terraform) or a code change that hasn't been applied yet.
 - [observability.yml](.github/workflows/observability.yml) tests the alert rules with `promtool`.
 
 ## Design decisions and assumptions
 
-- **AKS** as the hosting service, because the exercise is Kubernetes-focused. It runs on the free tier with one node to stay within budget.
+- **AKS** as the hosting service, because the exercise is Kubernetes-focused. It uses the Free control-plane tier and a single worker node to keep costs low. Only the control plane is free; the node is billed.
 - **GitHub Actions** instead of Azure DevOps, because the code lives on GitHub and GitHub can log in to Azure with OIDC.
 - **Small runtime image:** plain Alpine with only the `node` binary copied in. npm, yarn and corepack are not in the final image.
 - **Public load balancer on port 80,** so the health check can be opened from a browser.
@@ -99,7 +104,7 @@ Two more workflows:
 
 - **No stored credentials:**
   - GitHub logs in to Azure with OIDC, so no client secret or registry password is stored anywhere.
-  - Only the deploy job can request an Azure token.
+  - In the CI/CD workflow, only the deploy job gets `id-token: write` (the permission to request an Azure token). The separate Terraform plan workflow also logs in with OIDC, to read Azure and the Terraform state.
   - AKS pulls images with its managed identity.
 - **Least privilege:**
   - The GitHub identity can only push to this one registry and deploy to this one cluster.
@@ -126,7 +131,7 @@ Two more workflows:
 |---|---|
 | [trivy-image-before.txt](docs/security/trivy-image-before.txt) | Original base image: 10 HIGH vulnerabilities, all inside npm |
 | [trivy-image-after.txt](docs/security/trivy-image-after.txt) | Deployed image: 0 HIGH/CRITICAL |
-| [trivy-fs-scan.txt](docs/security/trivy-fs-scan.txt) | Repository scan: 0 HIGH/CRITICAL |
+| [trivy-fs-scan.txt](docs/security/trivy-fs-scan.txt) | Repository scan: 0 HIGH/CRITICAL. One known finding, `AZU-0041` (public AKS API server), is suppressed on purpose as an accepted risk (see Tradeoffs). It is not absent |
 | [npm-audit.txt](docs/security/npm-audit.txt) | 0 vulnerabilities |
 | [k8s-runtime-check.txt](docs/security/k8s-runtime-check.txt) | Live pod runs as user 1000, read-only filesystem, no capabilities |
 
