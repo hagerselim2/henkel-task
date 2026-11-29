@@ -144,6 +144,16 @@ Two more workflows:
 - Azure Policy to enforce the pod security rules across the cluster.
 - Dependabot or Renovate for dependency updates.
 
+## Issues I hit and how I solved them
+
+| Issue | Root cause | What I did |
+|---|---|---|
+| Pipeline failed on Trivy `AZU-0041` (CRITICAL): the AKS API server is open to all IPs | GitHub-hosted runners have no fixed IPs, so an IP allow-list would block deployments | Accepted the risk on purpose, with an inline suppression and justification in `main.tf`, and Entra ID-only access as mitigation. I did not disable the scan |
+| Image scan found 10 HIGH CVEs | All of them were inside npm, which ships with `node:alpine`. Deleting npm with `rm` in a later layer doesn't remove it from the image | Rebuilt the runtime stage as plain Alpine with only the `node` binary copied in: 0 HIGH/CRITICAL, 62 → 53.5 MB |
+| `AADSTS700213: No matching federated identity record found` | GitHub's OIDC token subject now includes the owner and repo IDs (`repo:owner@id/repo@id:ref:...`). The federated credential still had the old format | Added a federated credential that matches the new subject |
+| New pod stuck `Pending`, rollout timed out | Single node: AKS system pods already request 94 % of its CPU, so the extra pod for the rolling update didn't fit | The pipeline rolled back automatically. I switched to `maxSurge: 0` (replace one pod at a time) and lowered the CPU request |
+| `terraform plan` showed changes nobody made in code | Managed Prometheus/Grafana had been enabled from the portal (drift and extra cost). AKS also applies default upgrade settings | Removed the portal-created resources, declared the defaults in code, and added a weekly drift-detection workflow. The plan is clean now |
+
 ## Known limitations
 
 - **Single node, single environment:** no high availability.
