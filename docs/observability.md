@@ -44,6 +44,79 @@ How it fits together:
 
 I chose to self-host. That's more work than a managed service such as Grafana Cloud or Datadog, but it's cheaper at scale and the data stays on the private network. For a small team I'd honestly go with a managed service.
 
+## Installing it with Helm
+
+I install every component with the official community Helm charts. Each chart's values file lives in Git, the chart versions are pinned, and every install uses `helm upgrade --install`. That makes each step safe to re-run: it installs the first time and upgrades after that.
+
+**Which chart goes where**
+
+| Chart | Repo | Installed in | What it gives us |
+|---|---|---|---|
+| `kube-prometheus-stack` | prometheus-community | every cluster | Prometheus Operator, Prometheus, Alertmanager, kube-state-metrics, node-exporter. Grafana is enabled only in the central cluster |
+| `opentelemetry-collector` | open-telemetry | every cluster as a DaemonSet (agent), central cluster as a Deployment (gateway) | receives OTLP from the apps and forwards it to the backends |
+| `opentelemetry-operator` | open-telemetry | every cluster | auto-instrumentation for the Node.js pods through one annotation |
+| `prometheus-blackbox-exporter` | prometheus-community | EKS, AKS and an external location | synthetic `/health` and cross-cloud probes |
+| `prometheus-postgres-exporter` | prometheus-community | AKS | PostgreSQL metrics |
+| `mimir-distributed` | grafana | central cluster | long-term metrics on Azure Blob |
+| `loki` | grafana | central cluster | logs on Azure Blob |
+| `tempo-distributed` | grafana | central cluster | traces on Azure Blob |
+
+**Steps**
+
+1. Add the chart repositories:
+   ```bash
+   helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+   helm repo add grafana https://grafana.github.io/helm-charts
+   helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+   helm repo update
+   ```
+
+2. Install the central backends first (central cluster, namespace `observability`). Storage uses Azure Blob through Workload Identity, so no storage keys go into the values files:
+   ```bash
+   helm upgrade --install mimir grafana/mimir-distributed -n observability --create-namespace -f values/mimir.yaml --version <pinned>
+   helm upgrade --install loki  grafana/loki              -n observability -f values/loki.yaml  --version <pinned>
+   helm upgrade --install tempo grafana/tempo-distributed -n observability -f values/tempo.yaml --version <pinned>
+   ```
+
+3. Install the monitoring stack in every cluster (namespace `monitoring`). The same chart is used everywhere, with a small values file per cluster:
+   ```bash
+   helm upgrade --install kps prometheus-community/kube-prometheus-stack -n monitoring --create-namespace \
+     -f values/kps-common.yaml -f values/kps-<cluster>.yaml --version <pinned>
+   ```
+   - In EKS and AKS, Prometheus sends its data to Mimir with `remote_write` and keeps evaluating the local cluster health alerts.
+   - In the central cluster, Grafana is enabled, with Mimir, Loki and Tempo set up as data sources in the values file.
+
+4. Install the OpenTelemetry collectors and the operator:
+   ```bash
+   helm upgrade --install otel-agent open-telemetry/opentelemetry-collector -n monitoring \
+     --set mode=daemonset -f values/otel-agent.yaml --version <pinned>
+   helm upgrade --install otel-operator open-telemetry/opentelemetry-operator -n monitoring \
+     -f values/otel-operator.yaml --version <pinned>
+   # central cluster only:
+   helm upgrade --install otel-gateway open-telemetry/opentelemetry-collector -n observability \
+     --set mode=deployment -f values/otel-gateway.yaml --version <pinned>
+   ```
+
+5. Install the exporters:
+   ```bash
+   helm upgrade --install blackbox prometheus-community/prometheus-blackbox-exporter -n monitoring -f values/blackbox.yaml --version <pinned>
+   helm upgrade --install pg-exporter prometheus-community/prometheus-postgres-exporter -n monitoring -f values/pg-exporter.yaml --version <pinned>   # AKS only
+   ```
+
+6. Load the alert rules. [alerts.yaml](alerts.yaml) goes into the `kube-prometheus-stack` values under `additionalPrometheusRulesMap`. The Prometheus Operator then turns it into a `PrometheusRule`, so the rules are deployed and versioned like everything else.
+
+7. Instrument the apps. One annotation on the frontend and backend Deployments turns on Node.js auto-instrumentation:
+   ```yaml
+   instrumentation.opentelemetry.io/inject-nodejs: "monitoring/default"
+   ```
+
+8. Check it works:
+   - `helm list -A` shows every release as `deployed`.
+   - All targets are `UP` in Prometheus.
+   - The three dashboards show data, and a test request appears in Tempo with its logs in Loki.
+
+Later, the same charts and values files can be handed to Argo CD or Flux, so the installs happen through GitOps instead of by hand. Nothing in the steps changes.
+
 ## The four metrics I care about
 
 | Signal | What I measure | Where |
