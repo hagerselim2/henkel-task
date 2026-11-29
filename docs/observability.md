@@ -1,138 +1,120 @@
-# Observability, SRE and Reliability Design
+# Observability and Reliability
 
-Scope: the Section 3 application. The frontend runs in AWS EKS, the backend API in Azure AKS, and the database is Azure PostgreSQL, all joined by a private interconnect. **The problem to solve:** there is no observability today, and users see **latency spikes and intermittent failures**.
+This covers the application from Section 3: a frontend on AWS EKS, a backend on Azure AKS and PostgreSQL in Azure. Right now there's no observability, and users see **latency spikes and random failures**. Below is how I would set up monitoring so we can see those problems, find the cause quickly, and get alerted only when users are actually affected.
 
-Files:
-- This document: the design.
-- [alerts.yaml](alerts.yaml): recording and alerting rules.
-- [alerts.test.yaml](alerts.test.yaml): unit tests for the rules, run in CI by [observability.yml](../.github/workflows/observability.yml) with `promtool check rules` and `promtool test rules`.
+The alert rules are in [alerts.yaml](alerts.yaml) and the tests for them are in [alerts.test.yaml](alerts.test.yaml). Both pass `promtool check rules` and `promtool test rules`; the output is in [alerts-promtool-output.txt](alerts-promtool-output.txt). CI runs the same checks in [observability.yml](../.github/workflows/observability.yml).
 
----
+## Tools and how they fit together
 
-## 1. Goals
+I picked the stack I know best and that works the same way in both clouds:
 
-1. **See user pain first.** Measure what the user experiences at the edge and per service: request rate, errors and latency (RED).
-2. **Find the cause fast.** One click from an alert to the right dashboard, then to the right trace and its logs, using shared correlation IDs.
-3. **Page only for real user impact.** Paging uses SLO burn rates. Causes (saturation, a down link) raise warnings or tickets.
-4. **Work across both clouds.** One telemetry standard (OpenTelemetry) and one place to query, with no dependency on cloud-specific APM.
+- **OpenTelemetry** in the apps, for metrics, traces and logs, plus an OpenTelemetry Collector in each cluster.
+- **Prometheus** for metrics. **Mimir** adds long-term storage.
+- **Loki** for logs.
+- **Tempo** for traces.
+- **Grafana** for dashboards.
+- **Alertmanager** for routing alerts.
 
-## 2. Tool choice and architecture
-
-**Stack:** OpenTelemetry (instrumentation and collection) + Prometheus/Mimir (metrics) + Loki (logs) + Tempo (traces) + Grafana (dashboards) + Alertmanager (alert routing).
-
-| Decision | Why | Alternative and why not |
-|---|---|---|
-| **OpenTelemetry SDK + Collector** in both clusters | Vendor-neutral. One instrumentation for metrics, logs and traces. W3C `traceparent` propagation works across clouds. | Azure Monitor + CloudWatch X-Ray: two tools with two query languages, and traces would break at the cloud boundary. |
-| **Self-hosted LGTM** (Loki, Grafana, Tempo, Mimir) in a dedicated *observability* spoke in Azure, with Azure Blob as the storage backend | Uses existing team skills. Cheap object storage. Telemetry stays on the private network. | Grafana Cloud or Datadog: less operational work, but higher cost at scale and telemetry leaves the network. **Good choice if the team is small.** |
-| **Prometheus agent per cluster + local Alertmanager rules for cluster health** | Cluster-level alerts keep working even if the interconnect is down. | Only central evaluation: a network partition would hide its own alerts. |
+Why not each cloud's own tool, such as Azure Monitor and CloudWatch? We'd end up with two tools, two query languages and broken traces at the cloud boundary. OpenTelemetry passes the trace context along with every request, so one trace can follow a user request from CloudFront all the way to PostgreSQL.
 
 ```mermaid
 flowchart LR
   subgraph AWS EKS
-    FE[frontend pods<br/>OTel SDK] -->|OTLP| A1[OTel Collector<br/>DaemonSet agent]
-    K1[kube-state-metrics<br/>node-exporter<br/>cAdvisor] --> A1
-    YACE[CloudWatch exporter<br/>ALB, CloudFront, VPN, TGW] --> A1
-    BB1[blackbox probes<br/>EKS -> Azure ingress] --> A1
+    FE[frontend pods] --> A1[OTel Collector]
+    X1[kube-state-metrics, node-exporter,<br/>CloudWatch exporter, probes] --> A1
   end
-  subgraph Azure AKS backend
-    BE[backend pods<br/>OTel SDK] -->|OTLP| A2[OTel Collector<br/>DaemonSet agent]
-    K2[kube-state-metrics<br/>node-exporter<br/>cAdvisor] --> A2
-    PGX[postgres_exporter +<br/>Azure Monitor exporter<br/>PG, Firewall, ExpressRoute] --> A2
+  subgraph Azure AKS
+    BE[backend pods] --> A2[OTel Collector]
+    X2[kube-state-metrics, node-exporter,<br/>postgres_exporter, Azure exporter] --> A2
   end
-  A1 -->|OTLP gRPC + mTLS<br/>over private interconnect<br/>persistent queue| GW[OTel Collector gateway<br/>tail sampling, PII redaction]
-  A2 -->|OTLP| GW
-  subgraph Azure observability spoke
-    GW --> M[(Mimir / Prometheus<br/>metrics)]
-    GW --> L[(Loki<br/>logs)]
-    GW --> T[(Tempo<br/>traces)]
-    M & L & T --> G[Grafana]
-    M --> AM[Alertmanager] --> P[PagerDuty / Teams]
-  end
-  EXT[External synthetic probe<br/>outside both clouds] --> M
+  A1 -- private interconnect --> GW[Central collector]
+  A2 --> GW
+  GW --> M[(Prometheus / Mimir)]
+  GW --> L[(Loki)]
+  GW --> T[(Tempo)]
+  M & L & T --> G[Grafana]
+  M --> AM[Alertmanager] --> P[PagerDuty / Teams]
 ```
 
-How the pipeline behaves:
-- **Collector agents** (DaemonSet) receive OTLP from the pods, collect node and Kubernetes metrics, and add Kubernetes metadata (`k8s.namespace`, `k8s.pod`, `cloud.provider`, `cloud.region`, `service.version`).
-- **Interconnect outages:** the agents keep a **persistent sending queue**, so no telemetry is lost while the link is down.
-- **The gateway collector** does tail sampling, PII redaction and routing to the backends.
-- **External probe:** an external synthetic probe (e.g. Grafana Synthetic Monitoring or a small VM in another region) checks the public CloudFront URL. **This catches outages that internal probes cannot see.**
+How it fits together:
+- **Where the backend runs:** the central storage sits in a separate observability VNet in Azure, with Azure Blob as cheap storage.
+- **What each cluster runs:** its own collector, which adds Kubernetes and cloud labels to everything.
+- **If the link between the clouds goes down:** each collector buffers data to disk, so nothing is lost. Each cluster also keeps evaluating its own basic health alerts, so a network problem can't hide its own alerts.
+- **Outside view:** one probe runs from outside both clouds and checks the public website, so we notice outages that internal probes can't see.
 
-## 3. Metrics: the four golden signals
+I chose to self-host. That's more work than a managed service such as Grafana Cloud or Datadog, but it's cheaper at scale and the data stays on the private network. For a small team I'd honestly go with a managed service.
 
-Instrument each hop, so a latency spike can be traced to a specific hop.
+## The four metrics I care about
 
-| Signal | Definition (PromQL / source) | Where measured |
+| Signal | What I measure | Where |
 |---|---|---|
-| **Request rate** | `sum by (job) (rate(http_server_request_duration_seconds_count[5m]))` | CloudFront / ALB (CloudWatch), frontend, backend (OTel `http.server.request.duration`) |
-| **Error rate** | 5xx ÷ all requests: `job:slo_availability_error_ratio:rate5m` (recording rule). Client-side errors too: `http_client_request_duration_seconds_count{error_type!=""}` on the frontend → backend call | Every service, plus the frontend's *client* view of the backend, which includes network failures the backend never sees |
-| **Latency** | p50/p95/p99 from histograms: `histogram_quantile(0.95, sum by (job, le) (rate(http_server_request_duration_seconds_bucket[5m])))` | Edge, frontend server, **frontend → backend client span**, backend server, DB client (`db.client.operation.duration`) |
-| **Saturation** | CPU throttling, memory working set ÷ limit, DB pool `used/max`, PostgreSQL connections / CPU / IOPS, Azure Firewall throughput and SNAT ports, ExpressRoute / VPN bandwidth utilisation, node pressure | cAdvisor, kube-state-metrics, OTel DB metrics, postgres_exporter, Azure Monitor and CloudWatch exporters |
+| **Request rate** | requests per second per service and route | CloudFront/ALB, frontend, backend |
+| **Error rate** | share of requests returning 5xx, plus failed calls from the frontend to the backend (these include network errors the backend never sees) | every service |
+| **Latency** | p50, p95 and p99 from histograms | CloudFront/ALB, frontend, the frontend → backend call, backend, database queries |
+| **Saturation** | CPU throttling, memory vs limit, DB connection pool usage, PostgreSQL connections and CPU, firewall throughput, interconnect bandwidth | Kubernetes, the database, the network |
 
-**Key idea: latency budget by hop.** Look at three timings for the same request:
-- the frontend's **client** duration for the backend call,
-- the backend's **server** duration,
-- the DB client duration.
+The most useful trick for latency spikes is to **measure the same request at each hop**:
+- **Frontend waits much longer than the backend took?** The time went into the network: the interconnect, the firewall or DNS.
+- **Backend is slow, but the database is fast?** The problem is in the backend code.
+- **The database itself is slow?** Look at queries and locks.
 
-If client minus server is large, the time went into the network: the interconnect, the firewall or DNS. If server minus DB is large, the backend code is slow. If the DB duration itself is large, the database is the problem. Showing these side by side is the fastest way to localise a spike.
+I put these timings next to each other on the application dashboard.
 
-Cardinality rules:
-- Labels: `route` (templated, e.g. `/orders/{id}`), method and status class.
-- **Never** user IDs, raw URLs or request IDs as labels. Those belong in logs and traces.
+One rule for metrics: no user IDs, full URLs or request IDs as labels. They blow up the number of time series. That kind of detail belongs in logs and traces.
 
-## 4. SLOs and error budget policy
+## SLOs
 
-| SLO (30-day rolling) | Target | Budget | SLI source |
-|---|---|---|---|
-| Availability (non-5xx at the backend API, and at the edge) | 99.9 % | 43 min/month | `job:slo_availability_error_ratio:*` |
-| Latency (requests ≤ 500 ms) | 99 % | 1 % of requests | `job:slo_latency_error_ratio:*` (histogram bucket `le="0.5"`) |
-| Synthetic availability (external probe) | 99.9 % | – | `probe_success` |
+| What | Target (30 days) | Allowed failures |
+|---|---|---|
+| Availability: requests that don't fail with 5xx | 99.9 % | about 43 minutes a month |
+| Latency: requests faster than 500 ms | 99 % | 1 % of requests |
 
-Error budget policy:
-- **Budget > 50 %:** ship normally.
-- **Budget < 25 %:** only reliability fixes and low-risk changes.
-- **Budget exhausted:** freeze feature releases until the burn stops, and run a post-incident review.
+These targets are a starting point. I'd agree the real numbers with the product owner after a few weeks of data.
 
-The SLOs are reviewed quarterly with the product owner.
+When the error budget runs low:
+- **Below 25 %:** we only ship fixes and low-risk changes.
+- **Used up:** we pause feature releases until things are stable again.
 
-## 5. Dashboards
+## Dashboards
 
-All three dashboards share the template variables `env`, `cloud` and `service`, and show **deployment annotations** from the CI pipeline. Many spikes start right after a deploy.
+All three dashboards can be filtered by environment, cloud and service. They also show markers for each deployment, because many spikes start right after a release.
 
-### 5.1 Executive service health (management KPIs)
-Audience: management and product. Refreshed every 5 minutes, defaults to the last 30 days.
-- **SLO attainment** for availability and latency (current vs target) as stat panels with traffic-light colours.
-- **Error budget remaining** (%) and burn-down chart for the 30-day window.
-- User-facing availability from the external probe, with a monthly uptime %.
-- Request volume trend (week over week) and peak RPS.
-- p95 latency trend (daily).
-- Incidents: count, MTTA and MTTR (from PagerDuty), and minutes of SLO breach.
-- Change health: deployments per week and change failure rate (deploys followed by a burn alert).
+**1. Service health (for management)**
+- Are we meeting the SLOs? Shown as simple green, amber or red tiles.
+- How much error budget is left this month.
+- Uptime as measured from outside.
+- Traffic trend week over week.
+- Latency trend.
+- Number of incidents, and how long they took to fix.
+- Deployments per week, and how many caused problems.
 
-### 5.2 Application observability (on-call, developers)
-Audience: engineers during an incident. Defaults to the last 6 hours.
-- RED per service and **per route**: rate, 5xx / 4xx ratio, p50/p95/p99 heatmap.
-- **Hop latency breakdown:** edge → frontend server → frontend→backend client → backend server → DB (stacked p95, see section 3).
-- Dependency panel: DB operation duration and errors, DB pool `used/max` and wait time, external calls.
-- **Exemplars** on latency panels: click a slow point to open its trace in Tempo.
-- Logs panel from Loki filtered by the same `service` and `trace_id`, with error-log rate by `error.type`.
-- Tempo service graph (RED between services, generated from spans).
-- Runtime: Node.js event-loop lag, GC pause, heap. Pod restarts and OOM kills per version.
+**2. Application (for engineers on call)**
+- Request rate, errors and latency per service and per route.
+- The hop-by-hop latency breakdown described above.
+- Database query time, errors and connection pool usage.
+- Clicking a slow point on a latency graph opens an example trace of that request in Tempo.
+- The logs for the same service and trace in Loki.
+- A service map built from the traces.
+- Node.js runtime health: event loop delay, garbage collection, memory, pod restarts.
 
-### 5.3 Infrastructure observability (platform team)
-Audience: platform / SRE. Defaults to the last 24 hours.
-- **Kubernetes (EKS and AKS):** node CPU / memory / disk, pressure conditions, pod restarts, pending pods, **CPU throttling per container**, HPA current vs desired replicas, cluster-autoscaler events.
+**3. Infrastructure (for the platform team)**
+- **Kubernetes in both clusters:**
+  - node CPU, memory and disk,
+  - pod restarts and pending pods,
+  - CPU throttling per container,
+  - autoscaler activity.
 - **Network:**
-  - ExpressRoute and Direct Connect BGP state and throughput, VPN tunnel state.
-  - Which path is active: DX/ER or VPN backup.
-  - Cross-cloud probe latency (EKS → Azure ingress), packet drops.
-  - Azure Firewall throughput, latency probe, SNAT port use and deny rate.
-  - DNS resolver query volume and failures (Route 53 Resolver, Azure DNS Private Resolver).
-- **PostgreSQL:** CPU, memory, IOPS and storage, connections vs `max_connections`, replication lag (HA standby), slow queries, deadlocks, locks.
-- **Edge:** CloudFront / ALB 5xx, target response time, WAF blocked requests.
+  - interconnect and VPN status, including which path is active right now,
+  - cross-cloud latency from a probe,
+  - firewall throughput and dropped connections,
+  - DNS errors.
+- **PostgreSQL:** CPU, storage, connections, replication lag, slow queries and locks.
+- **Edge:** CloudFront and ALB errors, and requests blocked by the WAF.
 
-## 6. Logging
+## Logging
 
-### Structure (JSON, one event per line, stdout)
+Every service logs **JSON to stdout, one event per line**:
+
 ```json
 {
   "timestamp": "2026-11-28T21:26:51.123Z",
@@ -141,123 +123,116 @@ Audience: platform / SRE. Defaults to the last 24 hours.
   "service.name": "backend-api",
   "service.version": "b11724c",
   "deployment.environment": "prod",
-  "cloud.provider": "azure",
-  "k8s.namespace.name": "backend",
-  "k8s.pod.name": "backend-api-7584d97446-hw44z",
   "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
   "span_id": "00f067aa0ba902b7",
-  "request_id": "f3c1d2e4-...",
-  "http.request.method": "GET",
+  "request_id": "f3c1d2e4-7b1a-4c55-9d1e-2a4c6f0b8e91",
   "http.route": "/orders/{id}",
   "http.response.status_code": 503,
   "duration_ms": 1240,
-  "error.type": "DbPoolTimeoutError",
-  "error.message": "timeout acquiring connection after 1000 ms"
+  "error.type": "DbPoolTimeoutError"
 }
 ```
 
-Requirements:
-- **Field names follow OpenTelemetry semantic conventions**, so logs, metrics and traces join on the same keys.
-- **Mandatory fields:** `timestamp` (UTC, ISO 8601), `level`, `message`, `service.name`, `service.version`, `trace_id`, `span_id`, `request_id`.
-- **Levels:** `error` = needs attention, `warn` = degraded but handled, `info` = business or lifecycle events, `debug` = off in production and switchable at runtime.
-- **No PII or secrets.** Tokens, passwords, emails and full IPs are removed at the source with logger redaction, and again in the collector gateway with the `redaction` / `transform` processors as a safety net.
-- **Access logs:** one line per request at the ingress or ALB, with the same `request_id` and `trace_id`.
+The rules:
+- **Required fields:** every line has a timestamp in UTC, level, message, service name and version, `trace_id`, `span_id` and `request_id`.
+- **Field names** follow the OpenTelemetry naming, so logs, metrics and traces can be joined on the same fields.
+- **Log levels:**
+  - `error`: someone should look at it.
+  - `warn`: something degraded but we handled it.
+  - `info`: normal events.
+  - `debug`: off in production.
+- **No personal data or secrets.** The app masks them, and the collector removes anything that slips through.
+- **Loki labels:** only a few fixed labels (cluster, namespace, service, level, environment). Trace IDs and routes stay inside the log line; otherwise Loki gets slow and expensive.
 
-### Correlation IDs
-1. A **CloudFront Function** sets `X-Request-ID` (a UUID) if the request has none, and logs it in the CloudFront access logs.
-2. The frontend's OTel SDK starts the trace and propagates **W3C `traceparent`** and `X-Request-ID` on the call to the backend. The same headers cross the interconnect unchanged.
-3. The backend continues the trace. Every log line carries `trace_id` / `span_id`, injected automatically by the OTel log bridge.
-4. Grafana links them: **metric → exemplar → trace (Tempo) → logs (Loki, filtered by `trace_id`)**, and back. The `request_id` is returned to the client in a response header, so support can search for a user-reported failure.
+**How a request is followed end to end:**
+1. CloudFront adds an `X-Request-ID` header if the request doesn't have one.
+2. The frontend starts a trace and passes `traceparent` and `X-Request-ID` to the backend.
+3. The backend continues the same trace, and every log line includes the trace ID.
+4. In Grafana I can go from a latency graph to a trace, and from the trace to its logs.
 
-### Loki labels (low cardinality only)
-`cluster`, `namespace`, `service_name`, `level`, `env`. Everything else (trace ID, route, status) stays in the log body as structured metadata and is filtered at query time.
+We also return the request ID to the client. When a user reports an error, support can search for exactly that request.
 
-## 7. Traces
+## Traces
 
-- Auto-instrumentation (OTel Node.js) for HTTP server, HTTP client, PostgreSQL client and DNS. Manual spans only around business-critical steps.
-- **Tail sampling** in the gateway collector:
-  - keep **100 % of traces with errors**,
-  - keep **100 % slower than 500 ms** (exactly the spikes we hunt),
-  - keep **10 % of the rest**.
+- **Instrumentation:** OpenTelemetry auto-instrumentation covers HTTP calls, database queries and DNS. Manual spans only for important business steps.
+- **Sampling** happens centrally, after a trace is complete:
+  - **all** traces with an error,
+  - **all** traces slower than 500 ms,
+  - **10 %** of everything else.
 
-  This keeps cost flat but never drops an interesting trace.
-- Span metrics / service graph generated in Tempo. Exemplars link metrics to traces.
+  This keeps the cost low without losing the traces we actually need for spikes and failures.
 
-## 8. Retention
+## Retention
 
-| Data | Hot (fast query) | Long-term | Why |
+| Data | Kept for | Why |
+|---|---|---|
+| Metrics | 15 days at full detail, 13 months at 5-minute resolution | debugging now, capacity planning and yearly comparison later |
+| Application logs | 14 days searchable, 90 days archived | most debugging happens within days |
+| Audit and security logs | 1 year, cannot be changed | compliance and investigations |
+| Traces | 7 days | only useful for recent problems |
+
+## How I'd hunt the latency spikes and random failures
+
+For this setup, these are the usual suspects, roughly from most to least likely:
+
+1. **CPU throttling.** Tight CPU limits make Node.js pause, even when average CPU looks fine. Check the throttling metric. Fix it by raising the limit or adding replicas.
+2. **Database connection pool full.** Requests wait for a connection and then time out. Check pool usage and look for timeout errors in the logs. Fix slow queries or leaks, tune the pool, or add PgBouncer.
+3. **Interconnect failover.** If a link drops, traffic moves to the VPN and every call gets 20–50 ms slower. Check the BGP status and the cross-cloud latency probe.
+4. **DNS.** With `ndots: 5`, Kubernetes tries several names before the real one, and here each try crosses clouds. Check DNS time in traces. Fix with `ndots: 2` or a DNS cache on each node.
+5. **Firewall limits** at peak times. Check firewall throughput and dropped connections.
+6. **Pods restarting** after running out of memory, failing probes or a bad deploy. Check restarts and whether the spikes line up with deployments.
+7. **Slow queries or locks** in PostgreSQL. Check query times and lock waits.
+
+When a spike happens:
+1. Open the application dashboard and find which hop got slower, and whether it's one route, one pod or one cloud.
+2. Click into an example trace.
+3. Read its logs.
+4. Check saturation for that component, and whether something was deployed at the same time.
+
+Afterwards, if an alert or graph was missing, we add it.
+
+## Alerts
+
+I only want to page people when users are actually affected. Causes like high CPU or a failed link create warnings or tickets instead.
+
+For the SLOs I use **burn-rate alerts**. They fire when the error budget is being used up much faster than normal:
+- **Total outage:** pages within about 2 minutes.
+- **Small error rate** (for example 0.2 %): never pages, but creates a ticket if it keeps going for days.
+- **Recovery:** the alert clears quickly once the problem is fixed.
+
+A plain threshold like "error rate > 1 %" either pages too often or too late.
+
+| Area | Alert | When | Severity |
 |---|---|---|---|
-| Metrics, raw resolution | 15 days (Prometheus agent / Mimir) | 13 months, downsampled to 5 minutes (Mimir on Blob) | Year-over-year capacity planning and SLO reports |
-| Application logs | 14 days (Loki) | 90 days in Blob cool tier | Most debugging happens within days. 90 days covers late incident reviews |
-| Audit and security logs (Kubernetes audit, Azure Activity, CloudTrail, firewall, WAF) | 90 days in SIEM | **1 year**, immutable storage | Compliance and forensics |
-| Traces | 7 days (Tempo) | – | Only useful for recent debugging. Sampling keeps the volume small |
-| Alert and incident history | – | 2 years | Trend reviews (MTTR, noisy alerts) |
+| Availability | `AvailabilityErrorBudgetBurnFast` | errors use the budget 14× faster than allowed (1 h) or 6× (6 h) | page |
+| | `AvailabilityErrorBudgetBurnSlow` | 3× over a day, or 1× over 3 days | ticket |
+| | `EndpointDown` | the external probe fails for 2 minutes | page |
+| | `TargetDown` | more than half the pods can't be scraped | warning |
+| Latency | `LatencyErrorBudgetBurnFast` / `Slow` | too many requests slower than 500 ms, same logic as above | page / ticket |
+| | `LatencyP95High` | p95 above 1 second for 10 minutes | warning |
+| | `CrossCloudLatencyDegraded` | AWS → Azure probe above 50 ms (probably on the VPN backup) | warning |
+| Errors | `HighErrorRate` | more than 5 % errors for 5 minutes | warning |
+| Saturation | CPU throttling, DB pool full, PostgreSQL connections, crash-looping pods | see `alerts.yaml` | warning |
+| Network | `InterconnectBGPDown`, `VPNBackupTunnelDown` | a link or tunnel is down | warning / ticket |
+| Other | `TLSCertificateExpiringSoon` | less than 14 days left | ticket |
 
-## 9. Playbook: latency spikes and intermittent failures
+**Routing:**
+- **Pages** go to the on-call person through PagerDuty.
+- **Warnings** go to a Teams channel.
+- **Tickets** go to Jira for the next working day.
+- **No duplicate pages:** if the interconnect is down, we don't also page for the latency alerts it causes.
+- **Runbook link:** every alert has one.
 
-This works by hypothesis. Each check has a metric that confirms or rules it out, ordered from most to least likely for **this** architecture.
-
-| # | Hypothesis | Confirm with | Typical fix |
-|---|---|---|---|
-| 1 | **CPU throttling** from tight CPU limits. Node.js pauses, and p99 spikes while CPU usage looks normal. | `PodCPUThrottlingHigh`, throttled-periods ratio | Raise or remove the CPU limit (keep requests), scale out with HPA |
-| 2 | **DB connection pool exhaustion.** Requests wait for a connection, then time out (intermittent 5xx). | `db_client_connection_count{state="used"}` = max, rising pool wait time, `DbPoolTimeoutError` in logs | Fix slow queries and connection leaks, tune the pool size, add PgBouncer |
-| 3 | **Network path change:** interconnect BGP flap and failover to the VPN, adding 20–50 ms and some resets | `InterconnectBGPDown`, `CrossCloudLatencyDegraded`; frontend client span ≫ backend server span | Fix or replace the circuit. Tune BGP timers (BFD). Make sure retries are idempotent |
-| 4 | **DNS:** `ndots:5` search-domain lookups crossing clouds, resolver throttling | DNS spans in traces, resolver query logs, CoreDNS latency | `ndots: 2` / FQDN with a trailing dot, NodeLocal DNSCache |
-| 5 | **Azure Firewall / SNAT saturation** at peaks | Firewall throughput, latency probe, SNAT port metrics | Scale the firewall, use more public IPs for SNAT, put private endpoints where possible |
-| 6 | **Pod restarts / rollouts** (OOMKilled, failing liveness probes, deploys without graceful shutdown) | `PodCrashLooping`, deployment annotations line up with spikes | Fix memory limits, use readiness ≠ liveness, handle SIGTERM (already done in the demo app) |
-| 7 | **Noisy neighbour / node pressure** | Node CPU steal, disk pressure, evictions | Separate system and user node pools, set resource requests correctly |
-| 8 | **Slow queries / locks** in PostgreSQL | DB client span duration, `pg_stat_statements`, lock waits | Add indexes, fix queries, move reads to a replica |
-
-How to run it:
-1. On the Application dashboard, check which **hop** gets slower, and whether the problem is in one route, one pod, one AZ or one cloud.
-2. Open an **exemplar trace** from the spike.
-3. Read that trace's **logs**.
-4. Check the **saturation** panels for the matching component.
-5. Check for a **deploy annotation** at the same time.
-
-Record the finding in the incident review, and add an alert or dashboard panel if it was missing.
-
-## 10. Alerts
-
-Full rules: [alerts.yaml](alerts.yaml). Behaviour is proven by [alerts.test.yaml](alerts.test.yaml):
-- 5 % errors pages.
-- A healthy service stays quiet, and its SLI shows `0`, not "no data".
-- 0.2 % errors does **not** page.
-- A failed probe pages after 2 minutes.
-
-| Area | Alert | Condition | Severity |
-|---|---|---|---|
-| Availability | `AvailabilityErrorBudgetBurnFast` | burn > 14.4× (1 h & 5 m) or > 6× (6 h & 30 m) | **page** |
-| | `AvailabilityErrorBudgetBurnSlow` | burn > 3× (1 d & 2 h) or > 1× (3 d & 6 h) | ticket |
-| | `EndpointDown` | synthetic probe fails for 2 minutes | **page** |
-| | `TargetDown` | < 50 % of scrape targets up | warning |
-| Latency | `LatencyErrorBudgetBurnFast` / `Slow` | same burn windows on the "> 500 ms" ratio | **page** / ticket |
-| | `LatencyP95High` | p95 > 1 s for 10 minutes | warning |
-| | `CrossCloudLatencyDegraded` | EKS → Azure probe > 50 ms for 10 minutes | warning |
-| Error rate | `HighErrorRate` | 5xx > 5 % for 5 minutes (with traffic > 1 rps) | warning |
-| Saturation | `PodCPUThrottlingHigh`, `DBConnectionPoolSaturated`, `PostgresConnectionsHigh`, `PodCrashLooping` | see the rules | warning |
-| Connectivity | `InterconnectBGPDown`, `VPNBackupTunnelDown` | BGP < 100 %, tunnel down | warning / ticket |
-| Security / hygiene | `TLSCertificateExpiringSoon` | < 14 days | ticket |
-
-**Why multi-window burn rates?**
-- **Fast detection:** a total outage pages within about 2 minutes.
-- **Fast recovery:** the short window (5 minutes) clears the alert soon after the problem stops.
-- **No paging for blips:** a 0.2 % error rate never wakes anyone up.
-
-Plain thresholds such as "error rate > 1 %" either page too much or too late.
-
-### Routing (Alertmanager)
 ```yaml
 route:
-  receiver: teams-platform          # default: chat channel
+  receiver: teams-platform
   group_by: [alertname, job, cloud]
   routes:
     - matchers: [severity="page"]
-      receiver: pagerduty-oncall    # 24/7 on-call
+      receiver: pagerduty-oncall
     - matchers: [severity="ticket"]
-      receiver: jira-sre            # next working day
+      receiver: jira-sre
 inhibit_rules:
-  # When the interconnect is down, do not also page for every backend symptom on the frontend
   - source_matchers: [alertname="InterconnectBGPDown"]
     target_matchers: [alertname="CrossCloudLatencyDegraded"]
     equal: [env]
@@ -266,24 +241,22 @@ inhibit_rules:
     equal: [env]
 ```
 
-Alert hygiene:
-- **Runbook link:** every alert has a `runbook_url`.
-- **Pages are actionable:** each page needs a human action. Any page that turns out not to be actionable is fixed or downgraded in the weekly review.
-- **Tested:** the rules are unit-tested in CI.
+The tests in `alerts.test.yaml` prove four behaviours:
+- 5 % errors pages.
+- A healthy service stays quiet.
+- 0.2 % errors does not page.
+- A failing probe pages after 2 minutes.
 
-## 11. Rollout plan
+## Rollout
 
-| Phase | Scope | Outcome |
-|---|---|---|
-| 1 (week 1) | kube-prometheus-stack + blackbox probes (internal and external) + Grafana; SLO recording rules | Basic availability alerts and infrastructure dashboard |
-| 2 (weeks 2–3) | OTel SDK in frontend and backend, collectors, Tempo + Loki, JSON logging with trace IDs | Application dashboard, exemplars, end-to-end traces across clouds |
-| 3 (week 4) | Burn-rate paging, Alertmanager routing, runbooks, executive dashboard | Paging moves from "something is broken" to "users are affected" |
-| 4 (ongoing) | Error budget reviews, alert noise reviews, game days (fail over the interconnect on purpose) | Proven alerts and a reliability backlog |
+1. **Week 1:** Prometheus, Grafana and external probes. Basic availability alerts.
+2. **Weeks 2–3:** OpenTelemetry in both apps, Loki and Tempo, JSON logs with trace IDs.
+3. **Week 4:** burn-rate paging, routing, runbooks and the management dashboard.
+4. **After that:** monthly SLO reviews, cleaning up noisy alerts, and practice failovers of the interconnect.
 
-## 12. Tradeoffs and limitations
+## Tradeoffs and limits
 
-- **Self-hosted LGTM costs operations time** (upgrades, capacity, storage). That cost is accepted for neutrality between the clouds and lower data cost. A managed service is the better choice for a small team.
-- **Not deployed on the demo cluster.** The single free-tier node already has 94 % of its CPU requested by system pods (see README, problem 5). A full LGTM stack would not fit. The design is validated through the tested rule file, not a running stack. Azure Managed Prometheus/Grafana were tried briefly, then removed: they cost about $60/month and were not in Terraform.
-- **Tail sampling needs a stateful gateway.** All spans of a trace must reach the same gateway instance, which needs a load-balancing exporter in the agents.
-- **Metric names** for cloud sources (`expressroute_bgp_availability_percent`, `aws_vpn_tunnel_state`) depend on the exporter's relabelling configuration, which must be set to match these rules.
-- **SLO targets (99.9 % / 500 ms) are starting points.** They must be agreed with the product owner, based on a few weeks of baseline data.
+- **Running the stack ourselves takes effort:** upgrades, storage and scaling. I accept that for the cross-cloud setup, but a managed service is a valid alternative.
+- **None of this runs on the demo cluster.** The free-tier node is already almost full, with 94 % of its CPU reserved by system pods. So I proved the alert logic with tests instead of a live stack.
+- **Some cloud metric names** (ExpressRoute BGP, VPN tunnel state) depend on how the exporters are configured. The exporters need to be set up to match the names in `alerts.yaml`.
+- **The SLO numbers are my starting guess.** They need to be confirmed with real traffic data.

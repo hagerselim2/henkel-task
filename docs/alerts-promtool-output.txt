@@ -1,0 +1,12 @@
+# promtool v3.5.0  date: 2026-11-29T00:10:02Z
+
+$ promtool check rules alerts.yaml
+Checking alerts.yaml
+  SUCCESS: 31 rules found
+
+exit code: 0
+
+$ promtool test rules alerts.test.yaml
+  SUCCESS
+
+exit code: 0
